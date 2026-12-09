@@ -9,6 +9,8 @@
  *  5. 메뉴 [국산모아] → [② 사진 공유 다시 적용] (이미 올린 사진이 있을 때만)
  *  6. 메뉴 [국산모아] → [③ 수정 링크 만들기] (한 번만. 이후 등록분은 자동)
  *  7. 메뉴 [국산모아] → [④ 사진 교체 폼 만들기] → 그 폼에도 '파일 업로드' 질문 2개 추가
+ *  8. (가게 지도) 메뉴 [국산모아] → [⑤ 가게 탭 만들기] → '가게' 탭에 가게명·주소·링크 입력
+ *     → 주소를 넣으면 위도·경도가 자동으로 채워짐 → '가게' 탭을 웹에 게시(CSV)
  *
  * 하는 일
  *  - 질문·드롭다운이 들어간 폼을 만들고 이 시트에 응답이 쌓이게 연결
@@ -31,6 +33,8 @@ function onOpen() {
     .addItem('② 사진 공유 다시 적용', 'shareAllUploads')
     .addItem('③ 수정 링크 만들기', 'addEditLinks')
     .addItem('④ 사진 교체 폼 만들기', 'setupPhotoForm')
+    .addItem('⑤ 가게 탭 만들기 (지도)', 'setupStores')
+    .addItem('⑥ 가게 좌표 채우기', 'fillStoreCoords')
     .addItem('폼 링크 보기', 'showLinks')
     .addToUi();
 }
@@ -342,4 +346,104 @@ function writeGuide_(form) {
   sh.getRange('A1:A10').setFontWeight('bold');
   sh.setColumnWidth(1, 140);
   sh.setColumnWidth(2, 640);
+}
+
+
+/* ============================================================
+ * 가게 지도 — '가게' 탭
+ *  주소를 쓰면 위도·경도를 구글 지도로 찾아 채웁니다 (휴대폰 시트 앱에서도 동작).
+ * ============================================================ */
+const STORE_SHEET = '가게';
+const STORE_HEADERS = ['가게명', '주소', '위도', '경도', '링크', '분류', '설명', '사진', '전화', '노출'];
+
+function setupStores() {
+  const ui = SpreadsheetApp.getUi();
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(STORE_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(STORE_SHEET);
+    sh.getRange(1, 1, 1, STORE_HEADERS.length).setValues([STORE_HEADERS])
+      .setFontWeight('bold').setBackground('#e8efff');
+    sh.setFrozenRows(1);
+    [140, 260, 90, 90, 220, 100, 220, 160, 110, 50].forEach((w, i) => sh.setColumnWidth(i + 1, w));
+    sh.getRange('C2:D').setNumberFormat('0.000000');
+    sh.getRange('J2:J').setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireValueInList(['O', 'X'], true).setAllowInvalid(true).build());
+    sh.getRange(2, 1, 1, STORE_HEADERS.length).setNotes([[
+      '가게 이름 (필수)', '도로명 주소 — 입력하면 위도·경도가 자동으로 채워져요', '자동 입력 (직접 고쳐도 됨)', '자동 입력',
+      '가게 홈페이지·스마트스토어·네이버/카카오 지도 링크. 비우면 카카오맵으로 연결', '예: 두부·장류, 빵·과자, 로컬푸드, 방앗간', '한 줄 소개',
+      '사진 링크 (구글 드라이브 공유 링크 가능)', '전화번호', 'X면 사이트에서 숨김'
+    ]]);
+  }
+  // 주소를 고치면 좌표 자동 채우기 (설치형 트리거 — 한 번만)
+  const has = ScriptApp.getProjectTriggers().some((t) => t.getHandlerFunction() === 'onStoreEdit');
+  if (!has) ScriptApp.newTrigger('onStoreEdit').forSpreadsheet(ss).onEdit().create();
+  ss.setActiveSheet(sh);
+  fillStoreCoords_();
+  ui.alert('가게 탭 준비 완료',
+    "1) '가게' 탭에 가게명·주소·링크를 적으세요. 주소를 넣으면 위도·경도가 자동으로 채워져요.\n" +
+    "2) 파일 → 공유 → 웹에 게시 → '가게' 탭 + 쉼표로 구분된 값(.csv) → 게시\n" +
+    "3) 나온 주소를 사이트 config.js의 storesCsvUrl에 넣으면 지도에 핀이 나타나요.\n\n" +
+    "좌표가 안 채워진 줄은 메뉴 [⑥ 가게 좌표 채우기]로 다시 시도할 수 있어요.",
+    ui.ButtonSet.OK);
+}
+
+function onStoreEdit(e) {
+  if (!e || !e.range) return;
+  const sh = e.range.getSheet();
+  if (sh.getName() !== STORE_SHEET || e.range.getLastRow() < 2) return;
+  const col = storeCols_(sh);
+  if (!col.address) return;
+  if (e.range.getColumn() > col.address || e.range.getLastColumn() < col.address) return;
+  for (let r = Math.max(2, e.range.getRow()); r <= e.range.getLastRow(); r++) geocodeRow_(sh, col, r, true);
+}
+
+function fillStoreCoords() {
+  const n = fillStoreCoords_();
+  SpreadsheetApp.getUi().alert(n.ok + '곳 좌표를 채웠어요' + (n.fail ? ' · 주소를 못 찾은 줄: ' + n.fail.join(', ') + '행' : ''));
+}
+
+function fillStoreCoords_() {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(STORE_SHEET);
+  const res = { ok: 0, fail: [] };
+  if (!sh || sh.getLastRow() < 2) return res;
+  const col = storeCols_(sh);
+  for (let r = 2; r <= sh.getLastRow(); r++) {
+    const v = geocodeRow_(sh, col, r, false);
+    if (v === true) res.ok++;
+    else if (v === false) res.fail.push(r);
+  }
+  return res;
+}
+
+function storeCols_(sh) {
+  const head = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map((h) => String(h).replace(/\s/g, ''));
+  const at = (name) => head.indexOf(name) + 1;
+  return { address: at('주소'), lat: at('위도'), lng: at('경도') };
+}
+
+// true: 채움, false: 못 찾음, null: 할 일 없음
+function geocodeRow_(sh, col, r, overwrite) {
+  if (!col.address || !col.lat || !col.lng) return null;
+  const addr = String(sh.getRange(r, col.address).getValue()).trim();
+  const latCell = sh.getRange(r, col.lat), lngCell = sh.getRange(r, col.lng);
+  if (!addr) { if (overwrite) { latCell.clearContent(); lngCell.clearContent(); } return null; }
+  if (!overwrite && latCell.getValue() !== '' && lngCell.getValue() !== '') return null;
+  const loc = geocode_(addr);
+  if (!loc) { latCell.clearContent(); lngCell.clearContent(); latCell.setNote('주소를 찾지 못했어요. 도로명 주소로 다시 써 보세요.'); return false; }
+  latCell.setValue(loc.lat).setNote(null);
+  lngCell.setValue(loc.lng);
+  return true;
+}
+
+function geocode_(addr) {
+  try {
+    const r = Maps.newGeocoder().setLanguage('ko').setRegion('kr').geocode(addr);
+    if (r.status !== 'OK' || !r.results.length) return null;
+    const g = r.results[0].geometry.location;
+    return { lat: Math.round(g.lat * 1e6) / 1e6, lng: Math.round(g.lng * 1e6) / 1e6 };
+  } catch (err) {
+    console.error('geocode 실패', addr, err);
+    return null;
+  }
 }
